@@ -5,11 +5,12 @@ param(
     [ValidateSet('Install','Check','Status','Restore')][string]$Action='Install',
     [string]$CodexHome='',
     [string]$BackendPath='',
+    [Alias('Profile')][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$CodexProfile,
     [ValidateRange(5,120)][int]$VersionTimeoutSeconds=30,
     [switch]$ForceRestore
 )
 $ErrorActionPreference='Stop'
-$codeFile=$null; $inventoryFile=$null; $exitCode=1
+$inventoryFile=$null; $exitCode=1
 function Get-BackendInventory {
     $roots=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $rootVersions=@{}
@@ -117,6 +118,9 @@ function Write-NewTempFile([string]$Path,[byte[]]$Bytes) {
 }
 try {
     if ($ForceRestore -and $Action -ne 'Restore') { throw 'ForceRestore is only valid with Restore.' }
+    if ($PSBoundParameters.ContainsKey('CodexProfile') -and $Action -notin @('Install','Check')) {
+        throw 'Profile is only valid with Install/Check. Status/Restore use the latest installation record.'
+    }
     if ($Action -ne 'Status') { Write-Host 'NATIVE_IMAGEGEN_REGISTER (experimental)' }
     $python=$null; $prefix=@()
     foreach ($candidate in @(@{Name='py.exe';Prefix=@('-3')},@{Name='python.exe';Prefix=@()},@{Name='python3.exe';Prefix=@()})) {
@@ -144,17 +148,19 @@ try {
             Write-Host 'Backend startup and local native-tool checks must pass before configuration changes.'
         }
     }
-    $payload='__PAYLOAD__'
-    $inputStream=[IO.MemoryStream]::new([Convert]::FromBase64String($payload))
-    $gzip=[IO.Compression.GzipStream]::new($inputStream,[IO.Compression.CompressionMode]::Decompress)
-    $outputStream=[IO.MemoryStream]::new()
-    try { $gzip.CopyTo($outputStream); $bytes=$outputStream.ToArray() }
-    finally { $gzip.Dispose(); $inputStream.Dispose(); $outputStream.Dispose() }
-    $codeFile=Join-Path ([IO.Path]::GetTempPath()) ('codex-native-register-'+[Guid]::NewGuid().ToString('N')+'.py')
-    Write-NewTempFile $codeFile $bytes
-    $invokeArgs=$prefix+@('-I','-X','utf8',$codeFile,$Action.ToLowerInvariant(),'--version-timeout',[string]$VersionTimeoutSeconds)
+    # Execute the readable source shipped in the extracted release. No embedded
+    # payloads, decompression, downloads, or temporary executable source files.
+    $sourceFile=Join-Path $PSScriptRoot 'src\native_imagegen_register.py'
+    if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+        $sourceFile=Join-Path $PSScriptRoot 'codex-native-imagegen-register\src\native_imagegen_register.py'
+    }
+    if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+        throw 'Python source is missing. Extract the complete release ZIP before running this launcher.'
+    }
+    $invokeArgs=$prefix+@('-I','-X','utf8',$sourceFile,$Action.ToLowerInvariant(),'--version-timeout',[string]$VersionTimeoutSeconds)
     if (-not [string]::IsNullOrWhiteSpace($CodexHome)) { $invokeArgs+=@('--home',$CodexHome) }
     if ($inventoryFile) { $invokeArgs+=@('--inventory',$inventoryFile) }
+    if ($PSBoundParameters.ContainsKey('CodexProfile')) { $invokeArgs+=@('--profile',$CodexProfile) }
     if ($ForceRestore) { $invokeArgs+='--force-restore' }
     & $python @invokeArgs
     $exitCode=$LASTEXITCODE
@@ -162,7 +168,7 @@ try {
     Write-Host ('ERROR: '+$_.Exception.Message) -ForegroundColor Red
     $exitCode=1
 } finally {
-    foreach ($f in @($codeFile,$inventoryFile)) {
+    foreach ($f in @($inventoryFile)) {
         if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     }
 }

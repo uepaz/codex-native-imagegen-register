@@ -2,10 +2,8 @@
 """Experimental native image_gen registration adapter; Python 3.11+, no third-party packages.
 
 Uses the existing provider's API key, NOT a fabricated ChatGPT account.
-A noncredential x-openai-actor-authorization marker opts into the current native
-registration predicate. This is an undocumented compatibility workaround, not
-valid OpenAI actor authentication. The marker is sent to the configured relay.
-The relay must ignore/strip it; upstream image API compatibility is not assumed.
+Preserve a relay's existing static actor header. If absent, use a noncredential
+compatibility marker that the relay must ignore/strip.
 
 Before changing user files, run the ACTUAL app-bundled backend against a temporary
 loopback-only mock Responses/Images server. A successful mock is NOT a real image
@@ -193,16 +191,46 @@ def check_conflicts(config: dict[str, Any]) -> None:
             except FileNotFoundError:
                 pass
 
-def selected_profile(config: dict[str, Any]) -> str | None:
-    profiles = config.get("profiles", {})
-    if not isinstance(profiles, dict):
-        raise SetupError("profiles 必须为 TOML 表；未写入。")
-    profile = config.get("profile")
-    if profile is None:
-        return None
-    if not isinstance(profile, str) or not profile or not isinstance(profiles.get(profile), dict):
-        raise SetupError("当前 profile 无法从 config.toml 内解析；本版不会猜选配置或要求输入。")
-    return profile
+def profile_filename(profile: str) -> str:
+    if not isinstance(profile, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', profile):
+        raise SetupError('profile 名称只能包含英文字母、数字、连字符和下划线；未写入。')
+    return profile + '.config.toml'
+
+
+def merge_config(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Overlay TOML tables recursively; scalar values and arrays replace defaults."""
+    result = copy.deepcopy(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge_config(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def effective_config(files: dict[str, bytes | None], profile: str | None) -> dict[str, Any]:
+    config = parse_config(files['config.toml'])
+    if profile is not None:
+        name = profile_filename(profile)
+        if files.get(name) is None:
+            raise SetupError('指定的独立 profile 配置文件不存在；不会回退到主配置。')
+        config = merge_config(config, parse_config(files[name]))
+    if 'profile' in config or 'profiles' in config:
+        raise SetupError('发现旧 profile/[profiles] 配置；请先迁移到 <名称>.config.toml，并通过 -Profile/--profile 显式选择。')
+    return config
+
+
+def snapshot_files(before: dict, after: dict) -> tuple[str, ...]:
+    """Accept old two-file backups and one additional, local profile filename."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        raise SetupError('备份文件清单不是有效对象；未改动配置。')
+    names = set(before)
+    extra = names - set(FILES)
+    if (names != set(after) or not set(FILES) <= names or len(extra) > 1
+            or any(not isinstance(n, str) or not re.fullmatch(r'[A-Za-z0-9_-]+\.config\.toml', n)
+                   for n in extra)):
+        raise SetupError('备份文件清单包含无效文件名；未改动配置。')
+    return (*FILES, *sorted(extra))
 
 def local_environment(name: str) -> tuple[str | None, str]:
     """Read only the explicitly named variable, never enumerate user secrets."""
@@ -278,12 +306,6 @@ def ensure_local_scope(home: Path, config: dict[str, Any]) -> None:
     for filename in ("requirements.toml", "managed_config.toml"):
         if (home / filename).exists():
             raise SetupError(f"CODEX_HOME 内存在 {filename}。本工具不处理受管配置，未写入。")
-    name = config.get("profile")
-    if isinstance(name, str):
-        if not name or any(c in name for c in '/\\\0') or name in (".", ".."):
-            raise SetupError("profile 名称不是普通本地名称；未写入。")
-        if (home / (name + ".config.toml")).exists():
-            raise SetupError("当前 profile 使用独立 .config.toml 文件；本版仅处理主配置及其内嵌 profiles，不会忽略独立覆盖层后继续写入。")
 
 def ensure_app_closed() -> None:
     if os.name != "nt":
@@ -477,22 +499,30 @@ def normalize_toml_key_syntax(raw: bytes, provider_id: str | None = None) -> byt
     return result
 
 
-def plan(home: Path) -> dict[str, Any]:
-    before = {f: read_optional(home / f) for f in ('config.toml', 'auth.json')}
-    if before['config.toml'] is None:
+def actor_header(provider: dict[str, Any]) -> str | None:
+    values = [value for key, value in provider.get('http_headers', {}).items()
+              if key.lower() == ACTOR_HEADER]
+    if any(not isinstance(value, str) for value in values):
+        raise SetupError('供应商 actor header 必须是字符串。')
+    active = {value for value in values if value.strip()}
+    if len(active) > 1:
+        raise SetupError('供应商包含多个值不同的 actor header，请先核对该项。')
+    return next(iter(active), None)
+
+
+def plan(home: Path, profile: str | None = None) -> dict[str, Any]:
+    target_name = profile_filename(profile) if profile is not None else 'config.toml'
+    before = {f: read_optional(home / f) for f in dict.fromkeys((*FILES, target_name))}
+    if before['config.toml'] is None and profile is None:
         raise SetupError('没有找到当前 CODEX_HOME/config.toml；不会猜选供应商或提示输入。')
-    config = parse_config(before['config.toml'])
+    config = effective_config(before, profile)
     original_config = copy.deepcopy(config)
     check_conflicts(config)
     ensure_local_scope(home, config)
     # Provider credentials take precedence here. Leave unrelated login state
     # untouched; only parse auth.json if it is needed as the API key source.
-    profile = selected_profile(config)
-    effective = config['profiles'][profile] if profile else config
-    if any(effective.get(k) is not None for k in ('forced_login_method','forced_chatgpt_workspace_id','allowed_login_methods')):
-        raise SetupError('当前 profile 有登录策略限制；本工具不修改受管限制。')
-    pid = effective.get('model_provider', config.get('model_provider'))
-    model = effective.get('model', config.get('model'))
+    pid = config.get('model_provider')
+    model = config.get('model')
     if not isinstance(pid, str) or not pid.strip() or pid in {'openai','ollama','lmstudio','amazon-bedrock','amazon-bedrock-runtime'}:
         raise SetupError('需要配置中明确选中的自定义中转供应商；不会替换内置供应商。')
     if not isinstance(model, str) or not model.strip() or any(ord(c) < 32 for c in model) or model.lower().startswith('gpt-image'):
@@ -515,8 +545,9 @@ def plan(home: Path) -> dict[str, Any]:
             raise SetupError('供应商 HTTP headers 不是 TOML 表。')
         if any(k.lower() == 'authorization' for k in hs):
             raise SetupError('已有自定义 Authorization 请求头；凭据优先级有歧义，未修改。')
-        # This one header is part of the requested compatibility patch. Remove
-        # case variants and environment overrides so it is sent exactly once.
+    existing_actor = actor_header(provider)
+    for htype in ('http_headers', 'env_http_headers'):
+        hs = provider.get(htype, {})
         for k in list(hs):
             if k.lower() == ACTOR_HEADER:
                 del hs[k]
@@ -534,39 +565,38 @@ def plan(home: Path) -> dict[str, Any]:
         validate_secret(provider['experimental_bearer_token'])
         key_source = 'provider_bearer'
     else:
-        store = effective.get('cli_auth_credentials_store',config.get('cli_auth_credentials_store','file'))
+        store = config.get('cli_auth_credentials_store', 'file')
         if store not in ('file',None):
             raise SetupError('凭据可能位于系统密钥库；本版不会猜用旧 auth.json。')
         provider['experimental_bearer_token'] = auth_file_key(before['auth.json'])
         key_source = 'auth_file_copied_to_provider'
         notes.append('auth.json 保持原样；将同一个 API Key 补到当前供应商 bearer，避免关闭 OpenAI 认证后丢失凭据入口。config.toml 和备份可能含明文 Key。')
     provider['requires_openai_auth'] = False
-    provider.setdefault('http_headers', {})[ACTOR_HEADER] = ACTOR_MARKER
+    provider.setdefault('http_headers', {})[ACTOR_HEADER] = existing_actor or ACTOR_MARKER
     # Configuration uses [features.code_mode], not a top-level [code_mode].
     # Convert an existing boolean to a table without changing its enabled value.
-    for layer in ([config,effective] if profile else [config]):
-        features = layer.setdefault('features', {})
-        if not isinstance(features,dict):
-            raise SetupError('features 不是表。')
-        features['image_generation'] = True
-        cm = features.get('code_mode')
-        if isinstance(cm,bool):
-            cm = {'enabled':cm}
-        elif cm is None:
-            cm = {}
-        if not isinstance(cm,dict):
-            raise SetupError('features.code_mode 不是布尔值或表。')
-        direct = cm.setdefault('direct_only_tool_namespaces', [])
-        if not isinstance(direct,list) or any(not isinstance(v,str) for v in direct):
-            raise SetupError('direct_only_tool_namespaces 不是字符串数组。')
-        # Preserve other namespaces and their order; deduplicate image_gen only.
-        direct[:] = [v for i, v in enumerate(direct)
-                     if v != 'image_gen' or 'image_gen' not in direct[:i]]
-        if 'image_gen' not in direct:
-            direct.append('image_gen')
-        features['code_mode'] = cm
+    features = config.setdefault('features', {})
+    if not isinstance(features,dict):
+        raise SetupError('features 不是表。')
+    features['image_generation'] = True
+    cm = features.get('code_mode')
+    if isinstance(cm,bool):
+        cm = {'enabled':cm}
+    elif cm is None:
+        cm = {}
+    if not isinstance(cm,dict):
+        raise SetupError('features.code_mode 不是布尔值或表。')
+    direct = cm.setdefault('direct_only_tool_namespaces', [])
+    if not isinstance(direct,list) or any(not isinstance(v,str) for v in direct):
+        raise SetupError('direct_only_tool_namespaces 不是字符串数组。')
+    # Preserve other namespaces and their order; deduplicate image_gen only.
+    direct[:] = [v for i, v in enumerate(direct)
+                 if v != 'image_gen' or 'image_gen' not in direct[:i]]
+    if 'image_gen' not in direct:
+        direct.append('image_gen')
+    features['code_mode'] = cm
     catalog = None
-    catalog_name = effective.get('model_catalog_json', config.get('model_catalog_json'))
+    catalog_name = config.get('model_catalog_json')
     if catalog_name is not None:
         if not isinstance(catalog_name,str):
             raise SetupError('model_catalog_json 必须为文件路径。')
@@ -582,16 +612,36 @@ def plan(home: Path) -> dict[str, Any]:
             raise SetupError('现有模型目录不是有效 JSON。') from None
         if not isinstance(obj,dict) or not isinstance(obj.get('models'),list):
             raise SetupError('现有模型目录结构不受支持。')
-    # 兼容性取决于键的写法，与文件来源或旧标记是否保留无关；
-    # 即使功能字段已齐全，仍需规范化多余引号。
-    config_bytes = (normalize_toml_key_syntax(before['config.toml'], pid)
-                    if equivalent(config, original_config) else dump_toml(config))
-    after = {'config.toml': config_bytes, 'auth.json': before['auth.json']}
+    target = config
+    original_target = original_config
+    if profile is not None:
+        original_target = parse_config(before[target_name])
+        target = copy.deepcopy(original_target)
+        provider_patch = target.setdefault('model_providers', {}).setdefault(pid, {})
+        old_provider = original_config['model_providers'][pid]
+        for key, value in provider.items():
+            if key not in old_provider or not equivalent(old_provider[key], value):
+                provider_patch[key] = copy.deepcopy(value)
+        target_features = target.setdefault('features', {})
+        for key in ('image_generation', 'code_mode'):
+            target_features[key] = copy.deepcopy(config['features'][key])
+        # TOML overlays cannot delete inherited map entries. Do not modify the
+        # shared base provider or silently leave duplicate/overriding headers.
+        merged = merge_config(parse_config(before['config.toml']), target)
+        if not equivalent(merged, config):
+            raise SetupError('独立 profile 无法移除主配置中继承的 actor header 大小写重复项或环境覆盖；请先在主配置中清理该 header，再重试。')
+    target_bytes = (normalize_toml_key_syntax(before[target_name], pid)
+                    if equivalent(target, original_target) else dump_toml(target))
+    after = {**before, target_name: target_bytes}
     proposal = {'before':before, 'after':after, 'config':config, 'provider_id':pid,
-            'model':model, 'catalog':catalog, 'summary':{
+            'profile':profile, 'model':model, 'catalog':catalog, 'summary':{
+                'profile':profile, 'target_file':target_name,
+                'configuration_scope':'user_profile' if profile is not None else 'user_base',
                 'provider_model_and_address_preserved':True,
                 'credential_source':key_source,'auth_file_preserved':True,
-                'added_noncredential_actor_header':True,
+                'added_noncredential_actor_header':existing_actor is None,
+                'requires_openai_auth_before':original_config['model_providers'][pid].get('requires_openai_auth') is True,
+                'configuration_change_needed':before != after,
                 'native_tool':'image_gen.imagegen','notes':notes}}
     probe_authentication(proposal)
     return proposal
@@ -603,13 +653,13 @@ def probe_authentication(proposal: dict[str, Any]) -> tuple[dict[str, str], dict
     Return only synthetic credentials for the loopback probe. Neither the real
     API key nor its environment variable name is passed to the child process.
     """
-    config = parse_config(proposal['after']['config.toml'])
-    profile = selected_profile(config)
-    effective = config['profiles'][profile] if profile else config
-    pid = effective.get('model_provider', config.get('model_provider'))
+    config = effective_config(proposal['after'], proposal.get('profile'))
+    pid = config.get('model_provider')
     provider = config.get('model_providers', {}).get(pid, {})
     if provider.get('requires_openai_auth') is not False:
         raise SetupError('待写入供应商未设置 requires_openai_auth=false；未提交配置。')
+    if not actor_header(provider):
+        raise SetupError('待写入供应商缺少非空的静态 actor header。')
     if 'env_key' in provider:
         name = provider['env_key']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -736,11 +786,11 @@ def output_evidence(body: dict[str, Any], fixture: str) -> dict[str, Any]:
 
 
 def probe_stage(flags: dict[str, bool], request_count: int, exit_code: int | None,
-                problem: str | None) -> str:
+                problem: str | None, *, account_ready: bool) -> str:
+    if not account_ready:
+        return 'APP_SERVER_AUTH_CHECK_FAILED'
     if problem:
         return 'PROBE_ERROR'
-    if not flags['app_server_no_login_required']:
-        return 'APP_SERVER_AUTH_CHECK_FAILED'
     if request_count == 0:
         return 'NO_RESPONSES_REQUEST_CAPTURED'
     if not flags['native_schema_seen']:
@@ -771,7 +821,7 @@ class ProbeServer(http.server.ThreadingHTTPServer):
         self.prefix = '/probe-'+uuid.uuid4().hex+'/v1'
         self.fixture = base64.b64encode(png_fixture()).decode()
         self.flags = {'native_schema_seen':False,'native_images_request_seen':False,
-                      'native_image_returned_to_model':False,'app_server_no_login_required':False}
+                      'native_image_returned_to_model':False}
         self.sent_call = False
         self.response_count = 0
         self.schema_locations: set[str] = set()
@@ -930,7 +980,10 @@ def popen_probe(command: list[str],env: dict[str,str],cwd: Path,stderr) -> subpr
                             start_new_session=(os.name!='nt'))
 
 
-def account_probe(command: list[str], env: dict[str,str], cwd: Path) -> bool:
+def app_server_turn(command: list[str], env: dict[str, str], cwd: Path) -> dict[str, Any]:
+    """Exercise the desktop protocol in an ephemeral thread with no UI attached."""
+    report = {'api_key_account_seen': False, 'no_login_required': False,
+              'image_item_completed': False, 'turn_completed': False}
     with tempfile.TemporaryFile() as errors:
         p = popen_probe(command+['app-server'],env,cwd,errors)
         messages: queue.Queue = queue.Queue()
@@ -945,25 +998,59 @@ def account_probe(command: list[str], env: dict[str,str], cwd: Path) -> bool:
         th = threading.Thread(target=collect,daemon=True); th.start()
         def send(obj):
             p.stdin.write((json.dumps(obj)+'\n').encode()); p.stdin.flush()
-        def wait_id(n,seconds=15):
+        def wait_for(predicate, seconds=15):
             deadline=time.monotonic()+seconds
             while time.monotonic()<deadline:
                 try: item=messages.get(timeout=max(.01,deadline-time.monotonic()))
                 except queue.Empty: break
                 if item is None: break
-                if isinstance(item,dict) and item.get('id')==n:
+                if isinstance(item, dict) and predicate(item):
                     return item
             return {}
+
+        def request(number, method, params):
+            send({'id': number, 'method': method, 'params': params})
+            return wait_for(lambda msg: msg.get('id') == number).get('result') or {}
+
         try:
-            send({'id':1,'method':'initialize','params':{'clientInfo':{'name':'native_imagegen_local_probe','version':'unversioned'},
-                                                       'capabilities':{'experimentalApi':True}}})
-            if 'result' not in wait_id(1): return False
+            if not request(1, 'initialize', {
+                'clientInfo': {'name': 'native_imagegen_local_probe', 'version': 'unversioned'},
+                'capabilities': {'experimentalApi': True},
+            }):
+                return report
             send({'method':'initialized','params':{}})
-            send({'id':2,'method':'account/read','params':{'refreshToken':False}})
-            result=wait_id(2).get('result',{})
-            return isinstance(result,dict) and result.get('requiresOpenaiAuth') is False
-        except (OSError,BrokenPipeError):
-            return False
+            account = request(2, 'account/read', {'refreshToken': False})
+            report['no_login_required'] = account.get('requiresOpenaiAuth') is False
+            report['api_key_account_seen'] = (account.get('account') or {}).get('type') == 'apiKey'
+            if not (report['no_login_required'] or report['api_key_account_seen']):
+                return report
+            thread = request(3, 'thread/start', {
+                'ephemeral': True, 'cwd': str(cwd), 'approvalPolicy': 'never', 'sandbox': 'read-only',
+            }).get('thread', {})
+            if not thread.get('id'):
+                return report
+            turn = request(4, 'turn/start', {
+                'threadId': thread['id'], 'input': [{'type': 'text', 'text': 'Local protocol test.'}],
+            }).get('turn', {})
+            if not turn.get('id'):
+                return report
+
+            def observe(message):
+                params = message.get('params') or {}
+                if params.get('threadId') != thread['id']:
+                    return False
+                if message.get('method') == 'item/completed' and params.get('turnId') == turn['id']:
+                    item = params.get('item', {})
+                    if item.get('type') == 'imageGeneration' and item.get('status') == 'completed':
+                        report['image_item_completed'] = True
+                return (message.get('method') == 'turn/completed'
+                        and params.get('turn', {}).get('id') == turn['id'])
+
+            completed = wait_for(observe, seconds=60)
+            report['turn_completed'] = completed.get('params', {}).get('turn', {}).get('status') == 'completed'
+            return report
+        except OSError:
+            return report
         finally:
             terminate_probe(p)
             th.join(timeout=2)
@@ -1147,9 +1234,72 @@ def select_backend(inventory: dict[str,Any], timeout: float = VERSION_TIMEOUT) -
 
 
 
+PROBE_FEATURES = ('image_generation', 'imagegenext', 'defer_image_generation',
+                  'code_mode', 'code_mode_only', 'code_mode_tool_search')
+
+
+def probe_features(config: dict[str, Any]) -> dict[str, Any]:
+    features = config.get('features', {})
+    return {key: features[key] for key in PROBE_FEATURES if key in features}
+
+
+@contextmanager
+def loopback_probe():
+    with ProbeServer() as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
+
+
+def desktop_probe(command: list[str], root: Path, config: dict[str, Any],
+                  template: dict[str, Any], probe_env: dict[str, str]) -> dict[str, Any]:
+    """Use a separate home and server so exec cannot satisfy the app-server checks."""
+    source = config['model_providers'][config['model_provider']]
+    test = copy.deepcopy(template)
+    test['features'] = {**probe_features(config), 'enable_request_compression': False}
+    provider = test['model_providers']['local_native_probe']
+    provider['requires_openai_auth'] = source.get('requires_openai_auth', False)
+    if not actor_header(source):
+        provider.pop('http_headers')
+    if 'experimental_bearer_token' not in source:
+        provider.pop('experimental_bearer_token', None)
+    root.mkdir()
+    with loopback_probe() as server:
+        proxy = f'http://127.0.0.1:{server.server_port}'
+        provider['base_url'] = proxy + server.prefix
+        env = isolated_env(root, proxy)
+        env.update(probe_env)
+        env['OPENAI_BASE_URL'] = provider['base_url']
+        home = root / 'home'
+        (home / 'config.toml').write_bytes(dump_toml(test))
+        # A provider key must win even when an unrelated API key login exists.
+        has_provider_key = 'env_key' in provider or 'experimental_bearer_token' in provider
+        (home / 'auth.json').write_text(json.dumps({
+            'auth_mode': 'apikey', 'OPENAI_API_KEY': 'unused-mock-login' if has_provider_key else PROBE_KEY,
+        }), encoding='utf-8')
+        report = app_server_turn(command, env, root / 'workspace')
+        stage = probe_stage(server.flags, server.response_count, 0, server.problem,
+                            account_ready=report['no_login_required'] or report['api_key_account_seen'])
+        if stage == 'LOCAL_NATIVE_ROUNDTRIP_PASSED':
+            if not report['turn_completed']:
+                stage = 'APP_SERVER_TURN_INCOMPLETE'
+            elif not report['image_item_completed']:
+                stage = 'APP_SERVER_IMAGE_ITEM_MISSING'
+        return {**report, 'stage': stage, 'passed': stage == 'LOCAL_NATIVE_ROUNDTRIP_PASSED',
+                'native_schema_locations': sorted(server.schema_locations),
+                'responses_request_count': server.response_count,
+                'probe_problem': server.problem}
+
+
 def native_probe(binary: Path, proposal: dict[str, Any],
-                 version_result: dict[str,Any] | None = None) -> dict[str, Any]:
+                 version_result: dict[str,Any] | None = None, *,
+                 compare_current: bool = False) -> dict[str, Any]:
     probe_credentials, probe_env = probe_authentication(proposal)
+    effective = effective_config(proposal['after'], proposal.get('profile'))
     if not binary.is_file():
         raise SetupError('没有找到应用自带的后端程序。')
     command=[str(binary)]
@@ -1162,19 +1312,17 @@ def native_probe(binary: Path, proposal: dict[str, Any],
         raise BackendStartError({'status':'BACKEND_CHANGED_BEFORE_NATIVE_PROBE',
                                  'configs_modified':False})
     version=checked['backend_version']
-    with tempfile.TemporaryDirectory(prefix='codex-native-imagegen-probe-') as td:
+    with tempfile.TemporaryDirectory(prefix='codex-native-imagegen-probe-') as td, loopback_probe() as server:
         root=Path(td); h=root/'home'; cwd=root/'workspace'
-        h.mkdir(); cwd.mkdir(); (root/'appdata').mkdir(); (root/'tmp').mkdir()
-        server=ProbeServer()
-        worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
         proxy='http://127.0.0.1:'+str(server.server_port)
+        env = isolated_env(root, proxy)
+        env['OPENAI_BASE_URL'] = proxy + server.prefix
+        env.update(probe_env)
         test_config={
             'model':proposal['model'],'model_provider':'local_native_probe',
             'cli_auth_credentials_store':'file','approval_policy':'never','sandbox_mode':'read-only',
             'web_search':'disabled','check_for_update_on_startup':False,
-            'features':{'image_generation':True,
-                        'code_mode':{'direct_only_tool_namespaces':['image_gen']},
-                        'enable_request_compression':False},
+            'features':{**probe_features(effective), 'enable_request_compression':False},
             'analytics':{'enabled':False},'feedback':{'enabled':False},
             'model_providers':{'local_native_probe':{
                 'name':'Local native protocol probe','base_url':proxy+server.prefix,
@@ -1185,35 +1333,43 @@ def native_probe(binary: Path, proposal: dict[str, Any],
         if proposal.get('catalog') is not None:
             cp=h/'models.json'; cp.write_bytes(proposal['catalog'])
             test_config['model_catalog_json']=str(cp)
-        (h/'config.toml').write_bytes(dump_toml(test_config))
-        # Do not inherit user credential env vars, Codex host overrides, MCP configs,
-        # project files, or a real auth.json. External HTTP proxy destinations are denied.
-        env={k:v for k,v in os.environ.items() if k.upper() in {
-            'PATH','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','SYSTEMDRIVE','PROCESSOR_ARCHITECTURE'}}
-        env.update({'CODEX_HOME':str(h),'HOME':str(root),'USERPROFILE':str(root),
-                    'APPDATA':str(root/'appdata'),'LOCALAPPDATA':str(root/'appdata'),
-                    'TEMP':str(root/'tmp'),'TMP':str(root/'tmp'),'TMPDIR':str(root/'tmp'),
-                    'HTTP_PROXY':proxy,'HTTPS_PROXY':proxy,'ALL_PROXY':proxy,
-                    'http_proxy':proxy,'https_proxy':proxy,'all_proxy':proxy,
-                    'NO_PROXY':'127.0.0.1,localhost','no_proxy':'127.0.0.1,localhost',
-                    'OPENAI_BASE_URL':proxy+server.prefix,'RUST_LOG':'off',
-                    'DO_NOT_TRACK':'1','NO_COLOR':'1'})
-        env.update(probe_env)
+        profile = proposal.get('profile')
+        if profile is not None:
+            base_config = copy.deepcopy(test_config)
+            base_features = probe_features(parse_config(proposal['after']['config.toml']))
+            base_config['features'] = {**base_features, 'enable_request_compression': False}
+            base_config['model_providers']['local_native_probe'].pop('http_headers')
+            profile_config = {
+                'model': proposal['model'], 'model_provider': 'local_native_probe',
+                'features': probe_features(parse_config(proposal['after'][profile_filename(profile)])),
+                'model_providers': {'local_native_probe': {
+                    'requires_openai_auth': False,
+                    'http_headers': {ACTOR_HEADER: ACTOR_MARKER}}},
+            }
+            (h/'config.toml').write_bytes(dump_toml(base_config))
+            (h/profile_filename(profile)).write_bytes(dump_toml(profile_config))
+        else:
+            (h/'config.toml').write_bytes(dump_toml(test_config))
+        exec_command = command + (['--profile', profile] if profile is not None else [])
         exit_code = None
         stdout_present = False
         stderr_present = False
         try:
             try:
-                server.flags['app_server_no_login_required']=account_probe(command,env,cwd)
+                desktop = desktop_probe(command, root/'desktop', effective, test_config, probe_env)
+                if compare_current:
+                    current = effective_config(proposal['before'], profile)
+                    baseline = desktop if equivalent(current, effective) else desktop_probe(
+                        command, root/'current', current, test_config, probe_env)
             except OSError as exc:
                 return {'passed':False,'backend_version':version,
                         'probe_problem':'APP_SERVER_START_FAILED','launch_error':error_fields(exc),
                         'upstream_relay_tested':False,'desktop_ui_tested':False}
-            if not server.flags['app_server_no_login_required']:
+            if not desktop['no_login_required']:
                 server.problem='APP_SERVER_ACCOUNT_PROBE_FAILED'
-            if server.flags['app_server_no_login_required']:
+            else:
                 with tempfile.TemporaryFile() as errors:
-                    p=popen_probe(command+['exec','--skip-git-repo-check','--ephemeral','--json',
+                    p=popen_probe(exec_command+['exec','--skip-git-repo-check','--ephemeral','--json',
                                           '-s','read-only','-C',str(cwd),
                                           'Local protocol test. Follow the provided local tool request. Do not execute shell commands.'],env,cwd,errors)
                     try:
@@ -1229,7 +1385,8 @@ def native_probe(binary: Path, proposal: dict[str, Any],
                         stderr_present = errors.tell() > 0
             diagnostics = {
                 'provider_authentication_route': 'env_key' if probe_env else 'explicit_bearer',
-                'stage': probe_stage(server.flags, server.response_count, exit_code, server.problem),
+                'stage': probe_stage(server.flags, server.response_count, exit_code, server.problem,
+                                     account_ready=desktop['no_login_required']),
                 'responses_request_count': server.response_count,
                 'native_schema_locations': sorted(server.schema_locations),
                 'wire_formats_seen': sorted(server.wire_formats),
@@ -1243,9 +1400,21 @@ def native_probe(binary: Path, proposal: dict[str, Any],
                 'exec_stderr_present': stderr_present,
             }
             result={'backend_version':version,**server.flags,'diagnostics':diagnostics,
+                    'app_server_no_login_required':desktop['no_login_required'],
                     'upstream_relay_tested':False,'desktop_ui_tested':False,
+                    'configuration_scope':'user_profile' if profile is not None else 'user_base',
+                    'sanitized_effective_config_tested':True,
+                    'profile_loader_tested':profile is not None and server.response_count > 0,
+                    'profile_inheritance_tested':profile is not None and server.response_count > 0,
+                    'account_probe_uses_flattened_config':profile is not None,
+                    'transport_tested':'http_sse','websocket_tested':False,
+                    'project_overrides_tested':False,
                     'test_used_synthetic_fixture':True,'native_exec_exit_code':exit_code}
-            result['passed']=all(server.flags.values()) and exit_code==0 and server.problem is None
+            result['app_server_probe'] = desktop
+            if compare_current:
+                result['current_api_key_probe'] = baseline
+            result['passed'] = (all(server.flags.values()) and exit_code == 0
+                                and server.problem is None and desktop['passed'])
             if server.problem:
                 result['probe_problem']=server.problem
             return result
@@ -1253,8 +1422,6 @@ def native_probe(binary: Path, proposal: dict[str, Any],
             return {'passed':False,'backend_version':version,
                     'probe_problem':'NATIVE_EXEC_START_FAILED','launch_error':error_fields(exc),
                     'upstream_relay_tested':False,'desktop_ui_tested':False}
-        finally:
-            server.shutdown(); server.server_close(); worker.join(timeout=2)
 
 
 @contextmanager
@@ -1290,7 +1457,11 @@ def active_state(root: Path) -> tuple[Path, dict[str, Any]] | None:
         if run.is_symlink() or not run.is_dir():
             raise ValueError()
         meta = json.loads(read_optional(run / "manifest.json") or b"null")
-        if meta["product"] != PRODUCT or set(meta["before"]) != set(FILES) or set(meta["after"]) != set(FILES):
+        if meta["product"] != PRODUCT:
+            raise ValueError()
+        snapshot_files(meta['before'], meta['after'])
+        if any(value is not None and (not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value))
+               for hashes in (meta['before'], meta['after']) for value in hashes.values()):
             raise ValueError()
         return run, meta
     except (ValueError, TypeError, KeyError):
@@ -1309,7 +1480,7 @@ def restore(home: Path, force: bool = False) -> dict[str, Any]:
             return {"state": "ALREADY_RESTORED", "backup": str(run)}
         # Old manifests are also supported: their hashes identify exactly which
         # files that installation changed. Never restore an untouched auth.json.
-        affected = [name for name in FILES if meta['before'][name] != meta['after'][name]]
+        affected = [name for name in meta['before'] if meta['before'][name] != meta['after'][name]]
         original: dict[str, bytes | None] = {}
         current = {name: read_optional(home / name) for name in affected}
         for name in affected:
@@ -1345,7 +1516,7 @@ def status(home: Path) -> dict[str, Any]:
         return {'state':'NOT_INSTALLED'}
     run,meta=state
     return {'state':meta['phase'].upper(),
-            'files_match_installed_snapshot':all(digest(read_optional(home/f))==meta['after'][f] for f in FILES),
+            'files_match_installed_snapshot':all(digest(read_optional(home/f))==meta['after'][f] for f in meta['after']),
             'configuration':meta.get('configuration',{}),'local_native_probe':meta.get('native_probe',{}),
             'backup':str(run),'real_oauth_performed':False,'upstream_relay_tested':False,'desktop_ui_tested':False}
 
@@ -1355,7 +1526,8 @@ def commit(home: Path, proposal: dict[str, Any], probe: dict[str, Any], root: Pa
         raise SetupError('原生工具自检未通过，禁止写入配置。')
     probe_authentication(proposal)
     before,after=proposal['before'],proposal['after']
-    if any(read_optional(home/f)!=before[f] for f in FILES):
+    files = snapshot_files(before, after)
+    if any(read_optional(home/f)!=before[f] for f in files):
         raise SetupError('配置在自检期间被其他进程修改；未提交修改。')
     prior_pointer = read_optional(root/'active.json')
     run=root/uuid.uuid4().hex; secure_dir(run)
@@ -1371,7 +1543,7 @@ def commit(home: Path, proposal: dict[str, Any], probe: dict[str, Any], root: Pa
     write_json(root/'active.json',{'product':PRODUCT,'run':run.name},root)
     changed=[]
     try:
-        for name in FILES:
+        for name in files:
             if read_optional(home/name)!=before[name]:
                 raise SetupError('配置写入期间发生并发修改；已停止。')
             if after[name]==before[name]:
@@ -1381,7 +1553,7 @@ def commit(home: Path, proposal: dict[str, Any], probe: dict[str, Any], root: Pa
             else:
                 atomic_write(home/name,after[name],run)
             changed.append(name)
-        if any(read_optional(home/f)!=after[f] for f in FILES):
+        if any(read_optional(home/f)!=after[f] for f in files):
             raise SetupError('写入后校验失败。')
         meta['phase']='installed'
         write_json(run/'manifest.json',meta,run)
@@ -1405,12 +1577,13 @@ def commit(home: Path, proposal: dict[str, Any], probe: dict[str, Any], root: Pa
     return status(home)
 
 
-def install(home: Path,binary: Path, version_result: dict[str,Any] | None=None) -> dict[str,Any]:
+def install(home: Path,binary: Path, version_result: dict[str,Any] | None=None,
+            profile: str | None = None) -> dict[str,Any]:
     with locked(home) as root:
         prior=active_state(root)
         if prior and prior[1]['phase'] not in ('restored','installed'):
             raise SetupError('存在未完成的本版安装记录；请先 Restore。')
-        proposal=plan(home)
+        proposal=plan(home, profile)
         print('正在用 App 自带后端检查原生 image_gen：仅本机模拟接口，不调用中转模型。',flush=True)
         result=native_probe(binary,proposal,version_result)
         if not result['passed']:
@@ -1419,13 +1592,18 @@ def install(home: Path,binary: Path, version_result: dict[str,Any] | None=None) 
                     'message':'该后端未通过这条兼容路径的本机自检；没有写入新配置。已有旧版改动也未自动撤销。'}
         # Probe subprocesses have exited; recheck that no actual application has reopened.
         ensure_app_closed()
-        if any(read_optional(home/f)!=proposal['before'][f] for f in FILES):
+        if any(read_optional(home/f)!=proposal['before'][f] for f in proposal['before']):
             raise SetupError('配置在自检期间发生改动；未提交修改，请重新执行。')
-        modified = any(proposal['before'][f] != proposal['after'][f] for f in FILES)
+        modified = proposal['before'] != proposal['after']
         if not modified and prior and prior[1]['phase']=='installed':
-            run,meta=prior; meta['native_probe']=result
-            write_json(run/'manifest.json',meta,run)
+            run,meta=prior
+            if (set(meta['after']) == set(proposal['after'])
+                    and meta.get('configuration', {}).get('profile') == profile):
+                meta['native_probe']=result
+                write_json(run/'manifest.json',meta,run)
             out=status(home); out.update(state='ALREADY_INSTALLED_NATIVE_PROBE_PASSED',files_modified=False)
+            out['checked_configuration'] = proposal['summary']
+            out['local_native_probe'] = result
             return out
         # Each modifying install gets its own snapshot. A no-op keeps the last
         # recovery point, even after unrelated user edits or a login refresh.
@@ -1441,12 +1619,17 @@ def main(argv: list[str] | None=None) -> int:
     parser.add_argument('--home',type=Path)
     parser.add_argument('--backend',type=Path)
     parser.add_argument('--inventory',type=Path)
+    parser.add_argument('--profile', help='显式选择 CODEX_HOME/<名称>.config.toml，仅用于 install/check')
     parser.add_argument('--version-timeout',type=float,default=VERSION_TIMEOUT)
     parser.add_argument('--force-restore',action='store_true')
     a=parser.parse_args(argv)
     try:
         if a.force_restore and a.action!='restore':
             raise SetupError('ForceRestore 仅适用于 Restore。')
+        if a.profile is not None:
+            profile_filename(a.profile)
+            if a.action not in ('install', 'check'):
+                raise SetupError('Profile 仅用于 Install/Check；Status/Restore 自动使用最近一次安装记录。')
         if not (5 <= a.version_timeout <= 120):
             raise SetupError('version-timeout 必须在 5 到 120 秒之间。')
         home=resolve_home(a.home)
@@ -1455,7 +1638,8 @@ def main(argv: list[str] | None=None) -> int:
         elif a.action=='restore':
             ensure_app_closed(); result=restore(home,a.force_restore)
         else:
-            ensure_app_closed()
+            if a.action == 'install':
+                ensure_app_closed()
             if a.inventory is not None:
                 if a.inventory.stat().st_size > 256*1024:
                     raise SetupError('后端清单过大；未修改配置。')
@@ -1466,19 +1650,27 @@ def main(argv: list[str] | None=None) -> int:
                 raise SetupError('未定位到 App 自带后端；未修改配置。')
             binary,launch=select_backend(inv,a.version_timeout)
             if a.action=='check':
-                p=plan(home)
-                print('只读本机工具检查：不会写入用户 config.toml/auth.json。',flush=True)
-                probe=native_probe(binary,p,launch['selected'])
+                p=plan(home, a.profile)
+                print('只读本机工具检查：不会写入用户主配置、profile 或 auth.json。',flush=True)
+                probe=native_probe(binary,p,launch['selected'], compare_current=True)
                 result={'state':'CHECK_PASSED' if probe['passed'] else 'CHECK_NATIVE_PROBE_FAILED',
-                        'configs_modified':False,'local_native_probe':probe}
+                        'configs_modified':False,'configuration':p['summary'],'local_native_probe':probe}
+                if 'current_api_key_probe' in probe:
+                    current = probe['current_api_key_probe']
+                    if not probe['passed']:
+                        result['message'] = '拟安装配置自检失败，请查看 app_server_probe 和 diagnostics 的 stage。'
+                    elif current['passed']:
+                        result['message'] = '当前配置的 API Key 模拟已完成原生生图往返。'
+                    else:
+                        result['message'] = '当前配置的 API Key 模拟未通过，拟安装配置通过。完全退出应用后运行 install.cmd，再新建会话。'
             else:
-                result=install(home,binary,launch['selected'])
+                result=install(home,binary,launch['selected'], profile=a.profile)
             result['backend_start']=launch
         print(json.dumps(result,ensure_ascii=False,indent=2))
         if result['state'].startswith(('INSTALLED_','ALREADY_INSTALLED_')):
             print('\n配置已就绪，且应用后端在本机模拟接口上完成原生工具调用。')
             print('这不是实际中转生图成功，也不是 OAuth 登录成功；请重开 App 新建对话实测。')
-            print('中转必须忽略/去除兼容用 actor 请求头，并兼容原生 Images API。')
+            print('请确认中转支持原生 Images API。若使用脚本补充的 actor 标记，中转需忽略或移除该标记。')
         return 2 if result['state'] in ('NOT_APPLIED_NATIVE_PROBE_FAILED','CHECK_NATIVE_PROBE_FAILED') else 0
     except KeyboardInterrupt:
         print('CANCELLED: 已中止。若处于写入阶段，请 Status/Restore。',file=sys.stderr); return 130

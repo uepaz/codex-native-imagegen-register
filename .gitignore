@@ -17,6 +17,7 @@ venv/
 !.env.example
 auth.json
 config.toml
+*.config.toml
 .codex/
 .native-imagegen-registration*/
 *.log
